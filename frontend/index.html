@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RAG Assistant</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <h1>RAG Assistant</h1>
+
+      <div class="sidebar-section">
+        <h2>Knowledge base</h2>
+        <p id="kb-status">...</p>
+        <p id="doc-count">...</p>
+        <button id="sidebar-build-btn" type="button" class="primary">Build</button>
+      </div>
+
+      <div class="sidebar-section">
+        <h2>Documents</h2>
+        <ul id="doc-list" class="doc-list"></ul>
+        <p id="doc-empty" class="muted">No documents yet.</p>
+        <label id="upload-label" class="upload-label">
+          Upload PDF / DOCX
+          <input id="upload-input" type="file" multiple accept=".pdf,.docx" hidden />
+        </label>
+      </div>
+
+      <div class="sidebar-section">
+        <h2>Models</h2>
+        <p id="llm-name" class="muted">...</p>
+        <p id="embedding-name" class="muted">...</p>
+      </div>
+
+      <button id="refresh-btn" type="button">Refresh</button>
+    </aside>
+
+    <main class="main">
+      <div id="banner" class="banner" hidden>
+        <span id="banner-text"></span>
+        <button id="banner-btn" type="button" hidden>Rebuild now</button>
+      </div>
+
+      <section class="view" data-view="loading">
+        <p>Loading...</p>
+      </section>
+
+      <section class="view" data-view="offline" hidden>
+        <h2>Backend not reachable</h2>
+        <p>Make sure the server is running, then try again.</p>
+        <button id="retry-btn" type="button">Retry</button>
+      </section>
+
+      <section class="view" data-view="no_documents" hidden>
+        <h2>Upload documents to get started</h2>
+        <p>Use the upload button in the sidebar to add PDF or DOCX files.</p>
+      </section>
+
+      <section class="view" data-view="needs_build" hidden>
+        <h2>Build the knowledge base</h2>
+        <p>Your documents are uploaded but not indexed yet. This can take a few minutes.</p>
+        <button id="build-btn" type="button" class="primary">Build knowledge base</button>
+      </section>
+
+      <section class="view" data-view="building" hidden>
+        <h2>Building knowledge base...</h2>
+        <p id="building-message">This can take a few minutes.</p>
+        <div class="spinner"></div>
+      </section>
+
+      <section class="view chat-view" data-view="ready" hidden>
+        <div id="messages" class="messages"></div>
+        <div class="chat-input-row">
+          <textarea id="chat-input" rows="2"
+            placeholder="Ask a question about your documents (Enter to send, Shift+Enter for a new line)"></textarea>
+          <div class="chat-buttons">
+            <button id="send-btn" type="button" class="primary">Send</button>
+            <button id="clear-btn" type="button">Clear</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
