@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -44,6 +45,12 @@ class Settings(BaseSettings):
     max_upload_mb: int = Field(default=20, ge=1)
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
 
+    # Observability (LangSmith)
+    langsmith_tracing: bool = False
+    langsmith_api_key: str = ""
+    langsmith_project: str = "local-knowledge-rag"
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
@@ -57,3 +64,28 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached application settings."""
     return Settings()
+
+
+def configure_langsmith(settings: Settings | None = None) -> bool:
+    """Sync LangSmith settings from `.env` into process environment variables.
+
+    Returns True when LangSmith tracing is active, False otherwise.
+    """
+    cfg = settings or get_settings()
+    if cfg.langsmith_tracing and cfg.langsmith_api_key.strip():
+        os.environ["LANGSMITH_TRACING"] = "true"
+        os.environ["LANGSMITH_API_KEY"] = cfg.langsmith_api_key.strip()
+        os.environ["LANGSMITH_PROJECT"] = cfg.langsmith_project.strip() or "local-knowledge-rag"
+        os.environ["LANGSMITH_ENDPOINT"] = (
+            cfg.langsmith_endpoint.strip() or "https://api.smith.langchain.com"
+        )
+        return True
+
+    if cfg.langsmith_tracing and not cfg.langsmith_api_key.strip():
+        print(
+            "Startup warning: LANGSMITH_TRACING=true but LANGSMITH_API_KEY is empty. "
+            "LangSmith tracing disabled."
+        )
+
+    os.environ["LANGSMITH_TRACING"] = "false"
+    return False

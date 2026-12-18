@@ -6,8 +6,8 @@ import {
   deleteDocument,
   uploadDocuments,
   startIngest,
-  postQuery,
-} from "./api.js";
+  postQueryStream,
+} from "./api.js?v=2";
 
 const MAX_HISTORY = 6;      // last 3 question/answer pairs
 const MAX_CONTENT = 4000;   // API limit per history message
@@ -170,10 +170,18 @@ function renderMessages() {
   const lastIndex = state.messages.length - 1;
 
   state.messages.forEach((msg, i) => {
-    const bubble = el("div", `bubble ${msg.role}${msg.error ? " error" : ""}`);
-    bubble.append(el("div", "", msg.content));
+    const isThinking = Boolean(msg.streaming && !msg.content);
+    const bubble = el(
+      "div",
+      `bubble ${msg.role}${msg.error ? " error" : ""}${isThinking ? " thinking" : ""}`
+    );
+    const textEl = el("div", "bubble-text", isThinking ? "Thinking..." : msg.content);
+    if (msg.streaming) bubble.dataset.streaming = "true";
+    bubble.append(textEl);
 
-    if (msg.sources && msg.sources.length) bubble.append(buildSources(msg.sources));
+    if (!msg.streaming && msg.sources && msg.sources.length) {
+      bubble.append(buildSources(msg.sources));
+    }
 
     if (msg.error && msg.retryQuestion && i === lastIndex && !state.chatBusy) {
       const retry = el("button", "", "Retry");
@@ -184,8 +192,6 @@ function renderMessages() {
 
     box.append(bubble);
   });
-
-  if (state.chatBusy) box.append(el("div", "bubble assistant thinking", "Thinking..."));
 
   box.scrollTop = box.scrollHeight;
 }
@@ -306,22 +312,50 @@ async function sendQuestion(question) {
     .slice(-MAX_HISTORY)
     .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CONTENT) }));
 
+  const assistantMsg = { role: "assistant", content: "", sources: [], streaming: true };
   state.messages.push({ role: "user", content: question });
+  state.messages.push(assistantMsg);
   state.chatBusy = true;
   renderMessages();
   render();
 
+  const box = $("messages");
+  const liveBubble = box.querySelector('[data-streaming="true"]');
+  const liveText = liveBubble ? liveBubble.querySelector(".bubble-text") : null;
+
   try {
-    const res = await postQuery({ question, chat_history: history });
-    state.messages.push({ role: "assistant", content: res.answer, sources: res.sources });
+    await postQueryStream(
+      { question, chat_history: history },
+      {
+        onSources(sources) {
+          assistantMsg.sources = sources;
+        },
+        onToken(token) {
+          assistantMsg.content += token;
+          if (liveBubble && liveText) {
+            liveBubble.classList.remove("thinking");
+            liveText.textContent = assistantMsg.content;
+            box.scrollTop = box.scrollHeight;
+          }
+        },
+        onDone(data) {
+          if (data.answer) assistantMsg.content = data.answer;
+        },
+      }
+    );
+    if (!assistantMsg.content.trim()) {
+      throw new ApiError(500, "The LLM returned an empty response. Please try again.");
+    }
+    assistantMsg.streaming = false;
   } catch (err) {
+    state.messages.pop(); // remove the incomplete streaming message
     let text = "Something went wrong. Please try again.";
     if (err instanceof ApiError) {
       if (err.status === 0) text = "Backend not reachable.";
       else if (err.status === 409) {
         text = err.message;
         refresh(); // the index is missing; switch to the build view
-      } else if (err.status === 400) text = err.message;
+      } else if (err.status === 400 || err.status === 500) text = err.message;
     }
     state.messages.push({ role: "assistant", content: text, error: true, retryQuestion: question });
   } finally {

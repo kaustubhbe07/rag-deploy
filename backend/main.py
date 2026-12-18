@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from backend.routes import router
-from src.config import get_settings
+from src.config import configure_langsmith, get_settings
 from src.embeddings import get_embedding_model
 from src.rag_chain import get_llm, load_rag_prompt
 from src.vectorstore import (
@@ -33,6 +33,10 @@ def _install_access_log_filter() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _install_access_log_filter()
+    if configure_langsmith():
+        print(
+            f"Startup: LangSmith tracing enabled (project={get_settings().langsmith_project})."
+        )
 
     # Startup: load heavy objects once.
     try:

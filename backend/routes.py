@@ -1,6 +1,10 @@
+import itertools
+import json
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 
 from backend.api_schemas import (
     DeleteResponse,
@@ -12,10 +16,11 @@ from backend.api_schemas import (
     IngestStatus,
     QueryRequest,
     QueryResponse,
+    SourceCitationOut,
     UploadResponse,
 )
 from src.config import get_settings
-from src.rag_chain import ask_question, build_index, get_llm_display_name
+from src.rag_chain import ask_question, ask_question_stream, build_index, get_llm_display_name
 from src.embeddings import EMBEDDING_MODEL
 from src.loaders import SUPPORTED_EXTENSIONS
 from src.vectorstore import DEFAULT_DOCUMENTS_DIR, vector_store_exists
@@ -71,6 +76,60 @@ def query(req: QueryRequest) -> QueryResponse:
         raise HTTPException(status_code=500, detail=str(exc))
 
     return QueryResponse.model_validate(result)
+
+
+def _format_sse(event_type: str, payload: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
+
+
+@router.post(
+    "/query/stream",
+    responses={
+        400: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+)
+def query_stream(req: QueryRequest) -> StreamingResponse:
+    stream = ask_question_stream(
+        req.question,
+        chat_history=[m.model_dump() for m in req.chat_history],
+        k=req.k,
+    )
+
+    try:
+        # Run validation and retrieval before starting the SSE stream.
+        first_event = next(stream)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    def event_generator() -> Iterator[str]:
+        for event in itertools.chain([first_event], stream):
+            event_type = event["type"]
+            if event_type == "sources":
+                payload = {
+                    "sources": [
+                        SourceCitationOut.model_validate(s).model_dump()
+                        for s in event.get("sources", [])
+                    ],
+                    "num_chunks": event.get("num_chunks", 0),
+                }
+            else:
+                payload = {k: v for k, v in event.items() if k != "type"}
+            yield _format_sse(event_type, payload)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 

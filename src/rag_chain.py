@@ -1,17 +1,20 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from langchain_core.documents import Document
 from langchain_core.prompts import PromptTemplate
 from langchain_ollama import ChatOllama
+from langsmith import traceable
 
-from src.config import get_settings
+from src.config import configure_langsmith, get_settings
 from src.schemas import RAGResponse, SourceCitation
 from src.vectorstore import load_vector_store, vector_store_exists, create_vector_store, rebuild_vector_store
 from src.retriever import format_retrieve_documents, retrieve_documents
 
 _settings = get_settings()
+configure_langsmith(_settings)
 DEFAULT_PROMPT_PATH = _settings.prompt_path
 DEFAULT_CHAT_MODEL = _settings.llm_model
 
@@ -94,12 +97,12 @@ def extract_sources(docs: list[Document]) -> list[SourceCitation]:
 
 
 
-def ask_question(
+def _prepare_rag_call(
     question: str,
     chat_history: list[dict] | None = None,
     k: int | None = None,
-) -> RAGResponse:
-    
+) -> tuple[str, list[SourceCitation], int]:
+    """Validate input, retrieve matching chunks, and build the final prompt."""
     cleaned_question = (question or "").strip()
     if not cleaned_question:
         raise ValueError("Please enter a question.")
@@ -111,7 +114,6 @@ def ask_question(
             "No knowledge base found. Build the index first...."
         )
 
-    # Load knowledge base and retrieve relevant chunks for this question.
     vectorstore = load_vector_store()
 
     try:
@@ -124,19 +126,57 @@ def ask_question(
     context = format_retrieve_documents(retrieved_docs)
     history_text = format_chat_history(history)
     prompt = load_rag_prompt()
-    llm = get_llm()
 
-    
     final_prompt = prompt.format(
         context=context,
         chat_history=history_text,
         question=cleaned_question,
     )
+    return final_prompt, extract_sources(retrieved_docs), len(retrieved_docs)
+
+
+def _reduce_stream_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine streamed events into a single summary output for LangSmith."""
+    tokens: list[str] = []
+    sources: list[SourceCitation] = []
+    num_chunks = 0
+    error: str | None = None
+
+    for event in events:
+        kind = event.get("type")
+        if kind == "sources":
+            sources = event.get("sources", [])
+            num_chunks = event.get("num_chunks", 0)
+        elif kind == "token":
+            tokens.append(event.get("content", ""))
+        elif kind == "error":
+            error = event.get("detail")
+
+    result: dict[str, Any] = {
+        "answer": "".join(tokens).strip(),
+        "sources": sources,
+        "num_chunks": num_chunks,
+    }
+    if error:
+        result["error"] = error
+    return result
+
+
+@traceable(name="rag_ask_question", run_type="chain")
+def ask_question(
+    question: str,
+    chat_history: list[dict] | None = None,
+    k: int | None = None,
+) -> RAGResponse:
+    final_prompt, sources, num_chunks = _prepare_rag_call(
+        question, chat_history=chat_history, k=k
+    )
+    llm = get_llm()
 
     try:
         result = llm.invoke(final_prompt)
         answer = result.content if hasattr(result, "content") else str(result)
-    except Exception as exc:        
+    except Exception as exc:
         raise RuntimeError(
             "The LLM failed to generate an answer. "
         ) from exc
@@ -149,11 +189,61 @@ def ask_question(
 
     return RAGResponse(
         answer=cleaned_answer,
-        sources=extract_sources(retrieved_docs),
-        num_chunks=len(retrieved_docs),
+        sources=sources,
+        num_chunks=num_chunks,
     )
 
 
+@traceable(
+    name="rag_ask_question_stream",
+    run_type="chain",
+    reduce_fn=_reduce_stream_events,
+)
+def ask_question_stream(
+    question: str,
+    chat_history: list[dict] | None = None,
+    k: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream RAG answer tokens after validating input and retrieving sources.
+
+    Yields event dicts with `type` in {"sources", "token", "done", "error"}.
+    Validation and retrieval errors raise before the first yield so HTTP handlers
+    can return proper 4xx/5xx status codes prior to opening the SSE stream.
+    """
+    final_prompt, sources, num_chunks = _prepare_rag_call(
+        question, chat_history=chat_history, k=k
+    )
+    yield {"type": "sources", "sources": sources, "num_chunks": num_chunks}
+
+    llm = get_llm()
+    full_parts: list[str] = []
+
+    try:
+        for chunk in llm.stream(final_prompt):
+            text = chunk.content if hasattr(chunk, "content") else str(chunk)
+            if text and (full_parts or text.strip()):
+                full_parts.append(text)
+                yield {"type": "token", "content": text}
+    except Exception:
+        yield {"type": "error", "detail": "The LLM failed to generate an answer."}
+        return
+
+    cleaned_answer = "".join(full_parts).strip()
+    if not cleaned_answer:
+        yield {
+            "type": "error",
+            "detail": "The LLM returned an empty response. Please try again.",
+        }
+        return
+
+    yield {"type": "done", "answer": cleaned_answer, "num_chunks": num_chunks}
+
+
+@traceable(
+    name="build_vectorstore_index",
+    run_type="chain",
+    process_inputs=lambda inputs: {"rebuild": inputs.get("rebuild", False)},
+)
 def build_index(
     rebuild: bool = False,
     on_progress: Callable[[str], None] | None = None,

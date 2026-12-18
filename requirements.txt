@@ -51,8 +51,9 @@ langchain-ollama>=1.0.0
 faiss-cpu>=1.12.0
 
 # ------------------------------
-# 8. Utilities
+# 8. Observability & Utilities
 # ------------------------------
+langsmith>=0.3.0
 numpy>=2.0.0
 httpx>=0.28.0
 

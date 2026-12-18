@@ -1,6 +1,7 @@
 from langchain_core.documents import Document
 from langchain_community.vectorstores import FAISS
 from langchain_core.vectorstores import VectorStoreRetriever
+from langsmith import traceable
 
 from src.config import get_settings
 
@@ -30,6 +31,11 @@ def create_retriever(
     )
 
 
+@traceable(
+    name="faiss_mmr_retrieve",
+    run_type="retriever",
+    process_inputs=lambda inputs: {k: v for k, v in inputs.items() if k != "vector_store"},
+)
 def retrieve_documents(
     vector_store: FAISS,
     query: str,

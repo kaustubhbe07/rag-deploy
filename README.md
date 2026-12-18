@@ -9,6 +9,7 @@ A fully local Retrieval-Augmented Generation (RAG) web application for querying 
 - **Vector Database:** `FAISS` (`faiss-cpu`), persisted locally in `data/vectorstore/`
 - **LLM:** `qwen3.5:4b` via local [Ollama](https://ollama.com/) (`langchain-ollama`)
 - **Backend:** FastAPI, Uvicorn, Pydantic
+- **Observability:** [LangSmith](https://smith.langchain.com/) (`@traceable` spans for retrieval, generation, and indexing)
 - **Frontend:** Vanilla HTML, CSS, and ES-module JavaScript served directly by FastAPI
 
 ## Key Features
@@ -18,7 +19,7 @@ A fully local Retrieval-Augmented Generation (RAG) web application for querying 
 - **Structure-Aware Chunking:** Preserves section headings and page provenance via Docling's `HybridChunker` aligned with the `BAAI/bge-m3` tokenizer.
 - **Multi-Document & Out-of-Scope Retrieval:** Uses Maximal Marginal Relevance (MMR) for chunk diversity across documents and a relevance score threshold to filter out unrelated context.
 - **Background Indexing with Stage Progress:** Builds and rebuilds the FAISS index asynchronously with live stage status updates (`Loading` → `Chunking` → `Embedding` → `Saving`).
-- **Source Citations & Follow-up Memory:** Answers include collapsible citations (filename, page number, section hierarchy, text preview) and retain recent chat history.
+- **Source Citations & Follow-up Memory:** Answers stream token-by-token over Server-Sent Events (SSE), include collapsible citations (filename, page number, section hierarchy, text preview), and retain recent chat history.
 
 ## Project Structure
 
@@ -110,6 +111,7 @@ A fully local Retrieval-Augmented Generation (RAG) web application for querying 
 | `POST` | `/ingest` | Starts background indexing (`{"rebuild": false \| true}`) |
 | `GET` | `/ingest/status` | Polls background indexing state and stage message |
 | `POST` | `/query` | Queries the knowledge base with optional `chat_history` and `k` |
+| `POST` | `/query/stream` | Streams grounded answer tokens, sources, and completion over SSE |
 
 ## Configuration
 
@@ -119,3 +121,4 @@ All settings in `.env` (see [`.env.example`](.env.example)) are loaded via `pyda
 - **Embeddings & Chunking:** `EMBEDDING_MODEL`, `EMBEDDING_DEVICE`, `EMBEDDING_BATCH_SIZE`, `CHUNK_MAX_TOKENS`
 - **Retrieval:** `RETRIEVER_K`, `RETRIEVER_FETCH_K`, `RETRIEVER_LAMBDA_MULT`, `RETRIEVER_SCORE_THRESHOLD`
 - **Paths & API:** `DOCUMENTS_DIR`, `VECTORSTORE_DIR`, `PROMPT_PATH`, `MAX_UPLOAD_MB`, `CORS_ORIGINS`
+- **Observability (LangSmith):** `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT` (set `LANGSMITH_TRACING=true` and add your API key from [smith.langchain.com](https://smith.langchain.com/) to trace queries, retrieved chunks, and Ollama calls)
