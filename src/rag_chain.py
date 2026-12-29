@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterator
 from functools import lru_cache
 import inspect
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from src.retriever import format_retrieve_documents, retrieve_documents
 
 _settings = get_settings()
 configure_langsmith(_settings)
+logger = logging.getLogger(__name__)
 DEFAULT_PROMPT_PATH = _settings.prompt_path
 DEFAULT_GENERAL_PROMPT_PATH = _settings.general_prompt_path
 DEFAULT_CHAT_MODEL = _settings.llm_model
@@ -289,6 +291,54 @@ def _reduce_stream_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _extract_chunk_text(chunk: Any) -> str:
+    """Normalize text from a streamed or invoked LangChain message chunk."""
+    content = chunk.content if hasattr(chunk, "content") else chunk
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return str(content)
+
+
+def _format_llm_error(exc: Exception) -> str:
+    """Return a safe, actionable error message while hiding raw credentials."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (401, 403):
+        return (
+            f"The LLM request was rejected ({status_code}). "
+            "Check LLM_API_KEY and provider permissions."
+        )
+    if status_code == 404:
+        return (
+            "The configured LLM model or endpoint was not found (404). "
+            "Check LLM_MODEL and LLM_BASE_URL."
+        )
+    if status_code == 429:
+        return (
+            "The LLM provider rate-limited or exceeded quota (429). "
+            "Please wait and try again or check your API quota."
+        )
+
+    err_type = type(exc).__name__
+    err_lower = f"{err_type} {exc}".lower()
+    if "connect" in err_lower or "timeout" in err_lower:
+        return (
+            "Could not connect to the LLM service. "
+            "Check LLM_PROVIDER, LLM_BASE_URL / OLLAMA_BASE_URL, and network access."
+        )
+
+    return f"The LLM failed to generate an answer ({err_type}). Check server logs for details."
+
+
 @traceable(name="rag_ask_question", run_type="chain")
 def ask_question(
     question: str,
@@ -308,13 +358,13 @@ def ask_question(
 
     try:
         result = llm.invoke(final_prompt)
-        answer = result.content if hasattr(result, "content") else str(result)
+        answer = _extract_chunk_text(result)
     except Exception as exc:
-        raise RuntimeError(
-            "The LLM failed to generate an answer. "
-        ) from exc
+        logger.exception("LLM invoke failed")
+        print(f"[LLM Error] {type(exc).__name__}: {exc}", flush=True)
+        raise RuntimeError(_format_llm_error(exc)) from exc
 
-    cleaned_answer = str(answer).strip()
+    cleaned_answer = answer.strip()
     if not cleaned_answer:
         raise RuntimeError(
             "The LLM returned an empty response. Please try again."
@@ -353,6 +403,8 @@ def ask_question_stream(
         route_override=route,
         vectorstore_dir=vectorstore_dir,
     )
+    llm = get_llm()
+
     yield {
         "type": "sources",
         "sources": sources,
@@ -360,17 +412,18 @@ def ask_question_stream(
         "route": selected_route,
     }
 
-    llm = get_llm()
     full_parts: list[str] = []
 
     try:
         for chunk in llm.stream(final_prompt):
-            text = chunk.content if hasattr(chunk, "content") else str(chunk)
+            text = _extract_chunk_text(chunk)
             if text and (full_parts or text.strip()):
                 full_parts.append(text)
                 yield {"type": "token", "content": text}
-    except Exception:
-        yield {"type": "error", "detail": "The LLM failed to generate an answer."}
+    except Exception as exc:
+        logger.exception("LLM stream failed")
+        print(f"[LLM Error] {type(exc).__name__}: {exc}", flush=True)
+        yield {"type": "error", "detail": _format_llm_error(exc)}
         return
 
     cleaned_answer = "".join(full_parts).strip()
