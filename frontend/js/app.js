@@ -7,7 +7,8 @@ import {
   uploadDocuments,
   startIngest,
   postQueryStream,
-} from "./api.js?v=2";
+  resetSessionId,
+} from "./api.js?v=3";
 
 const MAX_HISTORY = 6;      // last 3 question/answer pairs
 const MAX_CONTENT = 4000;   // API limit per history message
@@ -44,9 +45,7 @@ function deriveAppState(s) {
   if (!s.loaded) return "loading";
   if (s.offline) return "offline";
   if (s.ingest && s.ingest.state === "running") return "building";
-  if (s.health.index_exists) return "ready";
-  if (s.health.document_count > 0) return "needs_build";
-  return "no_documents";
+  return "ready";
 }
 
 // ---------- render ----------
@@ -80,26 +79,41 @@ function renderDocuments(locked) {
 }
 
 function renderBanner(appState) {
-  const showRebuild = state.needsRebuild && appState === "ready";
+  const needsInitialBuild =
+    appState === "ready" &&
+    state.health &&
+    !state.health.index_exists &&
+    state.health.document_count > 0;
+  const showBuildAction =
+    appState === "ready" &&
+    ((state.needsRebuild && state.health && state.health.index_exists) || needsInitialBuild);
+
   let text = "";
   let kind = "info";
 
   if (state.notice) {
     text = state.notice.text;
     kind = state.notice.kind;
-    if (showRebuild) text += " Rebuild to include the changes.";
+    if (showBuildAction) text += " Build to apply document changes.";
   } else if (state.ingest && state.ingest.state === "failed" && appState !== "building") {
     text = `Build failed: ${state.ingest.error || state.ingest.message}`;
     kind = "error";
-  } else if (showRebuild) {
+  } else if (needsInitialBuild) {
+    text = "Documents uploaded. Build the knowledge base to ask document questions.";
+  } else if (showBuildAction) {
     text = "Documents changed. Rebuild to apply the changes.";
+  } else if (appState === "ready" && state.health && !state.health.index_exists) {
+    text = "No documents indexed yet. Upload PDF/DOCX files to query docs, or ask general questions now.";
   }
 
   const banner = $("banner");
   banner.hidden = !text;
   banner.className = `banner ${kind === "info" ? "" : kind}`;
   $("banner-text").textContent = text;
-  $("banner-btn").hidden = !showRebuild;
+  const bannerBtn = $("banner-btn");
+  bannerBtn.hidden = !showBuildAction;
+  bannerBtn.textContent =
+    state.health && state.health.index_exists ? "Rebuild now" : "Build now";
 }
 
 function render() {
@@ -178,6 +192,11 @@ function renderMessages() {
     const textEl = el("div", "bubble-text", isThinking ? "Thinking..." : msg.content);
     if (msg.streaming) bubble.dataset.streaming = "true";
     bubble.append(textEl);
+
+    if (msg.role === "assistant" && !msg.streaming && !msg.error && msg.route) {
+      const label = msg.route === "rag_query" ? "Docs" : msg.route === "general_query" ? "General" : msg.route;
+      bubble.append(el("div", "route-badge", `Route: ${label}`));
+    }
 
     if (!msg.streaming && msg.sources && msg.sources.length) {
       bubble.append(buildSources(msg.sources));
@@ -312,7 +331,13 @@ async function sendQuestion(question) {
     .slice(-MAX_HISTORY)
     .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CONTENT) }));
 
-  const assistantMsg = { role: "assistant", content: "", sources: [], streaming: true };
+  const assistantMsg = {
+    role: "assistant",
+    content: "",
+    sources: [],
+    route: null,
+    streaming: true,
+  };
   state.messages.push({ role: "user", content: question });
   state.messages.push(assistantMsg);
   state.chatBusy = true;
@@ -327,8 +352,9 @@ async function sendQuestion(question) {
     await postQueryStream(
       { question, chat_history: history },
       {
-        onSources(sources) {
+        onSources(sources, _numChunks, route) {
           assistantMsg.sources = sources;
+          if (route) assistantMsg.route = route;
         },
         onToken(token) {
           assistantMsg.content += token;
@@ -340,6 +366,7 @@ async function sendQuestion(question) {
         },
         onDone(data) {
           if (data.answer) assistantMsg.content = data.answer;
+          if (data.route) assistantMsg.route = data.route;
         },
       }
     );
@@ -388,7 +415,20 @@ $("build-btn").addEventListener("click", () => startBuild(false));
 $("sidebar-build-btn").addEventListener("click", () =>
   startBuild(Boolean(state.health && state.health.index_exists))
 );
-$("banner-btn").addEventListener("click", () => startBuild(true));
+$("banner-btn").addEventListener("click", () =>
+  startBuild(Boolean(state.health && state.health.index_exists))
+);
+$("new-session-btn").addEventListener("click", () => {
+  if (state.chatBusy) return;
+  if (state.documents.length && !confirm("Start a new isolated workspace session?")) return;
+  stopPolling();
+  resetSessionId();
+  state.messages = [];
+  state.notice = { text: "Started a fresh session.", kind: "info" };
+  state.needsRebuild = false;
+  renderMessages();
+  refresh();
+});
 
 $("upload-input").addEventListener("change", (e) => {
   const files = Array.from(e.target.files);

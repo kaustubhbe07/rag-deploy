@@ -14,6 +14,7 @@ class QueryRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     chat_history: list[ChatMessage] = Field(default_factory=list, max_length=20)
     k: int | None = Field(default=None, ge=1, le=20)
+    route: str | None = Field(default=None, max_length=64)
 
 
 class SourceCitationOut(BaseModel):
@@ -31,6 +32,7 @@ class QueryResponse(BaseModel):
     answer: str
     sources: list[SourceCitationOut] = Field(default_factory=list)
     num_chunks: int = 0
+    route: str | None = None
 
 
 # ---------- /health ----------

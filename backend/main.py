@@ -9,7 +9,8 @@ from fastapi.staticfiles import StaticFiles
 from backend.routes import router
 from src.config import configure_langsmith, get_settings
 from src.embeddings import get_embedding_model
-from src.rag_chain import get_llm, load_rag_prompt
+from src.rag_chain import get_llm, load_general_prompt, load_rag_prompt
+from src.router import get_router_llm, load_router_prompt
 from src.vectorstore import (
     invalidate_vector_store_cache,
     load_vector_store,
@@ -33,17 +34,20 @@ def _install_access_log_filter() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _install_access_log_filter()
-    if configure_langsmith():
+    settings = get_settings()
+    settings.sessions_dir.mkdir(parents=True, exist_ok=True)
+    if configure_langsmith(settings):
         print(
-            f"Startup: LangSmith tracing enabled (project={get_settings().langsmith_project})."
+            f"Startup: LangSmith tracing enabled (project={settings.langsmith_project})."
         )
 
-    # Startup: load heavy objects once.
+    # Startup: preload local heavy objects when configured locally.
     try:
-        get_embedding_model()
+        if settings.embedding_provider == "huggingface":
+            get_embedding_model()
         if vector_store_exists():
             load_vector_store()
-        print("Startup: embedding model and index preloaded.")
+        print("Startup: ready.")
     except Exception as exc:
         print(f"Startup preload failed: {exc}")
 
@@ -53,7 +57,10 @@ async def lifespan(app: FastAPI):
     invalidate_vector_store_cache()
     get_embedding_model.cache_clear()
     get_llm.cache_clear()
+    get_router_llm.cache_clear()
     load_rag_prompt.cache_clear()
+    load_general_prompt.cache_clear()
+    load_router_prompt.cache_clear()
 
 
 app = FastAPI(title="RAG API", version="0.1.0", lifespan=lifespan)

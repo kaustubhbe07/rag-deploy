@@ -46,6 +46,8 @@ button.primary:hover:not(:disabled) { background: #1d4ed8; }
 .sidebar p { margin: 0 0 0.3rem; font-size: 0.9rem; }
 .sidebar-section { margin-bottom: 1.5rem; }
 .sidebar-section > button { width: 100%; margin-top: 0.5rem; }
+.sidebar-actions { display: flex; gap: 0.5rem; }
+.sidebar-actions > button { flex: 1; }
 .muted { color: #6b7280; font-size: 0.8rem; word-break: break-word; }
 
 .main {
@@ -155,6 +157,11 @@ button.primary:hover:not(:disabled) { background: #1d4ed8; }
 .bubble.error { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
 .bubble.thinking { color: #6b7280; font-style: italic; }
 .bubble button { margin-top: 0.5rem; font-size: 0.85rem; }
+.route-badge {
+  margin-top: 0.45rem;
+  font-size: 0.72rem;
+  color: #6b7280;
+}
 
 .sources { margin-top: 0.75rem; font-size: 0.85rem; white-space: normal; }
 .sources summary { cursor: pointer; color: #2563eb; }

@@ -117,8 +117,21 @@ A fully local Retrieval-Augmented Generation (RAG) web application for querying 
 
 All settings in `.env` (see [`.env.example`](.env.example)) are loaded via `pydantic-settings`:
 
-- **LLM:** `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_NUM_CTX`, `LLM_REASONING`, `OLLAMA_BASE_URL`
-- **Embeddings & Chunking:** `EMBEDDING_MODEL`, `EMBEDDING_DEVICE`, `EMBEDDING_BATCH_SIZE`, `CHUNK_MAX_TOKENS`
+- **LLM:** `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_TEMPERATURE`, `LLM_NUM_CTX`, `LLM_REASONING`, `OLLAMA_BASE_URL`
+- **Embeddings & Chunking:** `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_DEVICE`, `EMBEDDING_BATCH_SIZE`, `PARSER_MODE`, `CHUNK_MAX_TOKENS`
 - **Retrieval:** `RETRIEVER_K`, `RETRIEVER_FETCH_K`, `RETRIEVER_LAMBDA_MULT`, `RETRIEVER_SCORE_THRESHOLD`
-- **Paths & API:** `DOCUMENTS_DIR`, `VECTORSTORE_DIR`, `PROMPT_PATH`, `MAX_UPLOAD_MB`, `CORS_ORIGINS`
-- **Observability (LangSmith):** `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT` (set `LANGSMITH_TRACING=true` and add your API key from [smith.langchain.com](https://smith.langchain.com/) to trace queries, retrieved chunks, and Ollama calls)
+- **Router:** `ROUTER_ENABLED`, `ROUTER_DEFAULT_ROUTE`, `ROUTER_MODEL`, `ROUTER_PROMPT_PATH`, `GENERAL_PROMPT_PATH`
+- **Paths & API:** `DOCUMENTS_DIR`, `VECTORSTORE_DIR`, `SESSIONS_DIR`, `PROMPT_PATH`, `MAX_UPLOAD_MB`, `CORS_ORIGINS`
+- **Observability (LangSmith):** `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`, `LANGSMITH_ENDPOINT` (set `LANGSMITH_TRACING=true` and add your API key from [smith.langchain.com](https://smith.langchain.com/) to trace queries, retrieved chunks, and LLM calls)
+
+## Cloud Deployment (Low-RAM PaaS + Per-Session Uploads)
+
+For low-RAM hosts (Render, Railway, Fly.io), use [`Dockerfile`](Dockerfile), [`requirements-cloud.txt`](requirements-cloud.txt), and [`render.yaml`](render.yaml):
+
+- **Lightweight parsing (`PARSER_MODE=lightweight`):** Uses `pypdfium2` + `python-docx` + `RecursiveCharacterTextSplitter` instead of `docling` / `torch`.
+- **Per-session isolation:** The frontend automatically generates an `X-Session-Id` so each user uploads, builds, and queries their own workspace under `SESSIONS_DIR`. Mount a persistent disk at `/app/data` in production.
+- **Recommended Cloud Providers:**
+  - **LLM (Groq):** `LLM_PROVIDER=openai`, `LLM_BASE_URL=https://api.groq.com/openai/v1`, `LLM_MODEL=llama-3.3-70b-versatile`, `LLM_API_KEY=<GROQ_API_KEY>`
+  - **LLM (xAI Grok):** `LLM_PROVIDER=openai`, `LLM_BASE_URL=https://api.x.ai/v1`, `LLM_MODEL=grok-3-mini`, `LLM_API_KEY=<XAI_API_KEY>`
+  - **Embeddings (Best free-tier quality):** `EMBEDDING_PROVIDER=google_genai`, `EMBEDDING_MODEL=models/gemini-embedding-001`, `EMBEDDING_API_KEY=<GEMINI_API_KEY>`
+  - **Embeddings (Low-cost OpenAI):** `EMBEDDING_PROVIDER=openai`, `EMBEDDING_MODEL=text-embedding-3-small`, `EMBEDDING_API_KEY=<OPENAI_API_KEY>`

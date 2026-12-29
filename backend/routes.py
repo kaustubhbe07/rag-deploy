@@ -1,9 +1,10 @@
 import itertools
 import json
+from pathlib import Path
+import re
 import threading
 from collections.abc import Iterator
-from pathlib import Path
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
 from backend.api_schemas import (
@@ -20,35 +21,57 @@ from backend.api_schemas import (
     UploadResponse,
 )
 from src.config import get_settings
-from src.rag_chain import ask_question, ask_question_stream, build_index, get_llm_display_name
-from src.embeddings import EMBEDDING_MODEL
+from src.embeddings import get_embedding_display_name
 from src.loaders import SUPPORTED_EXTENSIONS
-from src.vectorstore import DEFAULT_DOCUMENTS_DIR, vector_store_exists
+from src.rag_chain import ask_question, ask_question_stream, build_index, get_llm_display_name
+from src.vectorstore import vector_store_exists
 
 MAX_UPLOAD_BYTES = get_settings().max_upload_bytes
 CHUNK_SIZE = 1024 * 1024  # 1 MB
+_SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 router = APIRouter()
 
 
-def count_documents(folder: Path = DEFAULT_DOCUMENTS_DIR) -> int:
+def _resolve_workspace(x_session_id: str | None) -> tuple[str, Path, Path]:
+    """Resolve isolated document and vectorstore directories for a session."""
+    settings = get_settings()
+    if x_session_id is None or not x_session_id.strip():
+        return "default", settings.documents_dir, settings.vectorstore_dir
+
+    session_id = x_session_id.strip()
+    if not _SESSION_ID_PATTERN.match(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid X-Session-Id header. Use 8-64 alphanumeric, '-' or '_' characters.",
+        )
+
+    session_root = settings.sessions_dir / session_id
+    return session_id, session_root / "documents", session_root / "vectorstore"
+
+
+def count_documents(folder: Path | None = None) -> int:
     """Count supported files in the documents folder (0 if it doesn't exist)."""
-    if not folder.is_dir():
+    target_folder = folder if folder is not None else get_settings().documents_dir
+    if not target_folder.is_dir():
         return 0
     return sum(
         1
-        for p in folder.iterdir()
+        for p in target_folder.iterdir()
         if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
     )
 
 
 @router.get("/health", response_model=HealthResponse)
-def health() -> HealthResponse:
+def health(
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> HealthResponse:
+    _, docs_dir, store_dir = _resolve_workspace(x_session_id)
     return HealthResponse(
-        index_exists=vector_store_exists(),
-        document_count=count_documents(),
+        index_exists=vector_store_exists(store_dir),
+        document_count=count_documents(docs_dir),
         llm_model=get_llm_display_name(),
-        embedding_model=EMBEDDING_MODEL,
+        embedding_model=get_embedding_display_name(),
     )
 
 
@@ -61,12 +84,18 @@ def health() -> HealthResponse:
         500: {"model": ErrorResponse},
     },
 )
-def query(req: QueryRequest) -> QueryResponse:
+def query(
+    req: QueryRequest,
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> QueryResponse:
+    _, _, store_dir = _resolve_workspace(x_session_id)
     try:
         result = ask_question(
             req.question,
             chat_history=[m.model_dump() for m in req.chat_history],
             k=req.k,
+            route=req.route,
+            vectorstore_dir=store_dir,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
@@ -90,11 +119,17 @@ def _format_sse(event_type: str, payload: dict) -> str:
         500: {"model": ErrorResponse},
     },
 )
-def query_stream(req: QueryRequest) -> StreamingResponse:
+def query_stream(
+    req: QueryRequest,
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> StreamingResponse:
+    _, _, store_dir = _resolve_workspace(x_session_id)
     stream = ask_question_stream(
         req.question,
         chat_history=[m.model_dump() for m in req.chat_history],
         k=req.k,
+        route=req.route,
+        vectorstore_dir=store_dir,
     )
 
     try:
@@ -117,6 +152,7 @@ def query_stream(req: QueryRequest) -> StreamingResponse:
                         for s in event.get("sources", [])
                     ],
                     "num_chunks": event.get("num_chunks", 0),
+                    "route": event.get("route"),
                 }
             else:
                 payload = {k: v for k, v in event.items() if k != "type"}
@@ -143,8 +179,10 @@ def _safe_name(filename: str | None) -> str | None:
 
 
 @router.get("/documents", response_model=DocumentListResponse)
-def list_documents() -> DocumentListResponse:
-    folder = DEFAULT_DOCUMENTS_DIR
+def list_documents(
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> DocumentListResponse:
+    _, folder, _ = _resolve_workspace(x_session_id)
     if not folder.is_dir():
         return DocumentListResponse(documents=[])
 
@@ -161,8 +199,12 @@ def list_documents() -> DocumentListResponse:
     response_model=UploadResponse,
     responses={400: {"model": ErrorResponse}},
 )
-def upload_documents(files: list[UploadFile] = File(...)) -> UploadResponse:
-    DEFAULT_DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
+def upload_documents(
+    files: list[UploadFile] = File(...),
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> UploadResponse:
+    _, docs_dir, _ = _resolve_workspace(x_session_id)
+    docs_dir.mkdir(parents=True, exist_ok=True)
 
     saved: list[str] = []
     rejected: list[str] = []
@@ -173,7 +215,7 @@ def upload_documents(files: list[UploadFile] = File(...)) -> UploadResponse:
             rejected.append(upload.filename or "unnamed")
             continue
 
-        target = DEFAULT_DOCUMENTS_DIR / name
+        target = docs_dir / name
         size = 0
         too_large = False
 
@@ -205,12 +247,16 @@ def upload_documents(files: list[UploadFile] = File(...)) -> UploadResponse:
     response_model=DeleteResponse,
     responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
 )
-def delete_document(filename: str) -> DeleteResponse:
+def delete_document(
+    filename: str,
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> DeleteResponse:
+    _, docs_dir, _ = _resolve_workspace(x_session_id)
     name = _safe_name(filename)
     if name is None or name != filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
 
-    target = DEFAULT_DOCUMENTS_DIR / name
+    target = docs_dir / name
     if not target.is_file():
         raise HTTPException(status_code=404, detail=f"Document not found: {name}")
 
@@ -219,23 +265,32 @@ def delete_document(filename: str) -> DeleteResponse:
 
 
 _ingest_lock = threading.Lock()
-_ingest_status = IngestStatus()
+_ingest_statuses: dict[str, IngestStatus] = {}
 
 
-def _set_ingest_message(message: str) -> None:
+def _set_ingest_message(session_key: str, message: str) -> None:
     """Update the in-flight status message while an ingest build is running."""
-    global _ingest_status
-    print(f"[Ingest] {message}", flush=True)
+    print(f"[Ingest:{session_key}] {message}", flush=True)
     with _ingest_lock:
-        if _ingest_status.state == "running":
-            _ingest_status = IngestStatus(state="running", message=message)
+        current = _ingest_statuses.get(session_key)
+        if current and current.state == "running":
+            _ingest_statuses[session_key] = IngestStatus(state="running", message=message)
 
 
-def _run_ingest(rebuild: bool) -> None:
-    """Background task: build the index and record the outcome."""
-    global _ingest_status
+def _run_ingest(
+    session_key: str,
+    docs_dir: Path,
+    store_dir: Path,
+    rebuild: bool,
+) -> None:
+    """Background task: build the index for a session and record the outcome."""
     try:
-        summary = build_index(rebuild=rebuild, on_progress=_set_ingest_message)
+        summary = build_index(
+            rebuild=rebuild,
+            on_progress=lambda msg: _set_ingest_message(session_key, msg),
+            documents_dir=docs_dir,
+            vectorstore_dir=store_dir,
+        )
         if summary["status"] == "skipped":
             result = IngestStatus(
                 state="done",
@@ -249,16 +304,16 @@ def _run_ingest(rebuild: bool) -> None:
                 num_chunks=summary["num_chunks"],
             )
         print(
-            f"[Ingest] {result.message} "
+            f"[Ingest:{session_key}] {result.message} "
             f"(files={result.num_files}, chunks={result.num_chunks})",
             flush=True,
         )
     except Exception as exc:
         result = IngestStatus(state="failed", message="Build failed.", error=str(exc))
-        print(f"[Ingest] Build failed: {exc}", flush=True)
+        print(f"[Ingest:{session_key}] Build failed: {exc}", flush=True)
 
     with _ingest_lock:
-        _ingest_status = result
+        _ingest_statuses[session_key] = result
 
 
 @router.post(
@@ -270,19 +325,24 @@ def _run_ingest(rebuild: bool) -> None:
 def start_ingest(
     background_tasks: BackgroundTasks,
     req: IngestRequest = IngestRequest(),
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
 ) -> IngestStatus:
-    global _ingest_status
+    session_key, docs_dir, store_dir = _resolve_workspace(x_session_id)
     with _ingest_lock:
-        if _ingest_status.state == "running":
+        existing = _ingest_statuses.get(session_key)
+        if existing and existing.state == "running":
             raise HTTPException(status_code=409, detail="A build is already running.")
-        _ingest_status = IngestStatus(state="running", message="Building knowledge base...")
-        current = _ingest_status
+        current = IngestStatus(state="running", message="Building knowledge base...")
+        _ingest_statuses[session_key] = current
 
-    background_tasks.add_task(_run_ingest, req.rebuild)
+    background_tasks.add_task(_run_ingest, session_key, docs_dir, store_dir, req.rebuild)
     return current
 
 
 @router.get("/ingest/status", response_model=IngestStatus)
-def ingest_status() -> IngestStatus:
+def ingest_status(
+    x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
+) -> IngestStatus:
+    session_key, _, _ = _resolve_workspace(x_session_id)
     with _ingest_lock:
-        return _ingest_status
+        return _ingest_statuses.get(session_key, IngestStatus())

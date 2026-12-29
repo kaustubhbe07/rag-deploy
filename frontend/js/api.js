@@ -1,5 +1,29 @@
 // All backend calls live here. Same origin as the page, so no base URL is needed.
 
+const SESSION_STORAGE_KEY = "rag_session_id";
+
+function generateSessionId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export function getSessionId() {
+  let id = localStorage.getItem(SESSION_STORAGE_KEY);
+  if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
+    id = generateSessionId();
+    localStorage.setItem(SESSION_STORAGE_KEY, id);
+  }
+  return id;
+}
+
+export function resetSessionId() {
+  const id = generateSessionId();
+  localStorage.setItem(SESSION_STORAGE_KEY, id);
+  return id;
+}
+
 export class ApiError extends Error {
   constructor(status, message) {
     super(message);
@@ -8,9 +32,14 @@ export class ApiError extends Error {
 }
 
 async function request(path, options = {}) {
+  const headers = {
+    "X-Session-Id": getSessionId(),
+    ...(options.headers || {}),
+  };
+
   let response;
   try {
-    response = await fetch(path, options);
+    response = await fetch(path, { ...options, headers });
   } catch {
     throw new ApiError(0, "Backend not reachable.");
   }
@@ -58,7 +87,10 @@ export async function postQueryStream(payload, handlers = {}) {
   try {
     response = await fetch("/query/stream", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Session-Id": getSessionId(),
+      },
       body: JSON.stringify(payload),
     });
   } catch {
@@ -101,7 +133,7 @@ export async function postQueryStream(payload, handlers = {}) {
     const data = JSON.parse(dataLines.join("\n"));
 
     if (eventType === "sources") {
-      handlers.onSources?.(data.sources || [], data.num_chunks || 0);
+      handlers.onSources?.(data.sources || [], data.num_chunks || 0, data.route || null);
     } else if (eventType === "token") {
       handlers.onToken?.(data.content || "");
     } else if (eventType === "done") {

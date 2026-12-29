@@ -11,4 +11,5 @@ class SourceCitation:
 class RAGResponse:
     answer: str
     sources: list[SourceCitation] = field(default_factory=list)
-    num_chunks: int = 0    
+    num_chunks: int = 0
+    route: str | None = None

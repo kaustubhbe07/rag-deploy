@@ -1,6 +1,7 @@
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -15,19 +16,26 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM (Ollama)
+    # LLM (Ollama or OpenAI-compatible: Groq, xAI Grok, OpenAI, OpenRouter)
+    llm_provider: Literal["ollama", "openai"] = "ollama"
     llm_model: str = "qwen3.5:4b"
+    llm_api_key: str = ""
+    llm_base_url: str = ""
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_num_ctx: int = Field(default=8192, ge=512)
     llm_reasoning: bool = False
     ollama_base_url: str = ""
 
-    # Embeddings
+    # Embeddings (local HuggingFace, Google Gemini, or OpenAI-compatible)
+    embedding_provider: Literal["huggingface", "google_genai", "openai"] = "huggingface"
     embedding_model: str = "BAAI/bge-m3"
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
     embedding_device: str = "cpu"
     embedding_batch_size: int = Field(default=8, ge=1)
 
-    # Chunking
+    # Document Parsing & Chunking
+    parser_mode: Literal["auto", "docling", "lightweight"] = "auto"
     chunk_max_tokens: int = Field(default=512, ge=64)
 
     # Retrieval
@@ -39,7 +47,15 @@ class Settings(BaseSettings):
     # Storage & Prompts
     documents_dir: Path = Path("data/documents")
     vectorstore_dir: Path = Path("data/vectorstore")
+    sessions_dir: Path = Path("data/sessions")
     prompt_path: Path = Path("prompts/rag_prompt.txt")
+    general_prompt_path: Path = Path("prompts/general_prompt.txt")
+    router_prompt_path: Path = Path("prompts/router_prompt.txt")
+
+    # Query Router
+    router_enabled: bool = True
+    router_default_route: str = "rag_query"
+    router_model: str = ""
 
     # Backend API
     max_upload_mb: int = Field(default=20, ge=1)
@@ -58,6 +74,36 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def resolved_llm_api_key(self) -> str:
+        if self.llm_api_key.strip():
+            return self.llm_api_key.strip()
+        base = self.llm_base_url.lower()
+        if "groq.com" in base and os.getenv("GROQ_API_KEY"):
+            return os.environ["GROQ_API_KEY"].strip()
+        if "x.ai" in base and os.getenv("XAI_API_KEY"):
+            return os.environ["XAI_API_KEY"].strip()
+        for env_name in ("OPENAI_API_KEY", "GROQ_API_KEY", "XAI_API_KEY"):
+            val = os.getenv(env_name, "").strip()
+            if val:
+                return val
+        return ""
+
+    @property
+    def resolved_embedding_api_key(self) -> str:
+        if self.embedding_api_key.strip():
+            return self.embedding_api_key.strip()
+        if self.embedding_provider == "google_genai":
+            for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                val = os.getenv(env_name, "").strip()
+                if val:
+                    return val
+        elif self.embedding_provider == "openai":
+            val = os.getenv("OPENAI_API_KEY", "").strip()
+            if val:
+                return val
+        return ""
 
 
 @lru_cache(maxsize=1)

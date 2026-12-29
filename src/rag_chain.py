@@ -1,14 +1,16 @@
 from collections.abc import Callable, Iterator
 from functools import lru_cache
+import inspect
 from pathlib import Path
 from typing import Any
 
 from langchain_core.documents import Document
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.prompts import PromptTemplate
-from langchain_ollama import ChatOllama
 from langsmith import traceable
 
 from src.config import configure_langsmith, get_settings
+from src.router import bind_route_handler, classify_route, get_route
 from src.schemas import RAGResponse, SourceCitation
 from src.vectorstore import load_vector_store, vector_store_exists, create_vector_store, rebuild_vector_store
 from src.retriever import format_retrieve_documents, retrieve_documents
@@ -16,6 +18,7 @@ from src.retriever import format_retrieve_documents, retrieve_documents
 _settings = get_settings()
 configure_langsmith(_settings)
 DEFAULT_PROMPT_PATH = _settings.prompt_path
+DEFAULT_GENERAL_PROMPT_PATH = _settings.general_prompt_path
 DEFAULT_CHAT_MODEL = _settings.llm_model
 
 
@@ -32,11 +35,47 @@ def load_rag_prompt(prompt_path: str | Path = DEFAULT_PROMPT_PATH) -> PromptTemp
     )
 
 
+@lru_cache(maxsize=4)
+def load_general_prompt(prompt_path: str | Path = DEFAULT_GENERAL_PROMPT_PATH) -> PromptTemplate:
+    """Load and cache the prompt template used for non-RAG general queries."""
+    path = Path(prompt_path)
+    if not path.exists():
+        raise FileNotFoundError(f"General prompt file not found: {path}")
+
+    template_text = path.read_text(encoding="utf-8")
+    return PromptTemplate(
+        template=template_text,
+        input_variables=["chat_history", "question"],
+    )
+
+
 @lru_cache(maxsize=1)
-def get_llm() -> ChatOllama:
+def get_llm() -> BaseChatModel:
     settings = get_settings()
+
+    if settings.llm_provider == "openai":
+        from langchain_openai import ChatOpenAI
+
+        api_key = settings.resolved_llm_api_key
+        if not api_key:
+            raise RuntimeError(
+                "LLM_API_KEY (or GROQ_API_KEY / XAI_API_KEY / OPENAI_API_KEY) "
+                "is required when LLM_PROVIDER=openai."
+            )
+        openai_kwargs: dict[str, Any] = {
+            "model": settings.llm_model,
+            "temperature": settings.llm_temperature,
+            "api_key": api_key,
+            "streaming": True,
+        }
+        if settings.llm_base_url.strip():
+            openai_kwargs["base_url"] = settings.llm_base_url.strip()
+        return ChatOpenAI(**openai_kwargs)
+
+    from langchain_ollama import ChatOllama
+
     kwargs: dict = {
-        "model": DEFAULT_CHAT_MODEL,
+        "model": settings.llm_model,
         "temperature": settings.llm_temperature,
         "reasoning": settings.llm_reasoning,  # tells Ollama think=False so qwen3.5:4b answers directly in content
         "num_ctx": settings.llm_num_ctx,      # prevents chunks + history from filling Ollama's smaller default ctx
@@ -47,7 +86,19 @@ def get_llm() -> ChatOllama:
 
 
 def get_llm_display_name() -> str:
-    model_name=DEFAULT_CHAT_MODEL
+    settings = get_settings()
+    model_name = settings.llm_model
+    if settings.llm_provider == "openai":
+        base = settings.llm_base_url.lower()
+        if "groq.com" in base:
+            provider = "Groq"
+        elif "x.ai" in base:
+            provider = "xAI Grok"
+        elif "openrouter.ai" in base:
+            provider = "OpenRouter"
+        else:
+            provider = "OpenAI"
+        return f"{provider} / {model_name}"
     return f"Ollama / {model_name}"
 
 def format_chat_history(messages: list[dict])->str:
@@ -101,6 +152,7 @@ def _prepare_rag_call(
     question: str,
     chat_history: list[dict] | None = None,
     k: int | None = None,
+    vectorstore_dir: str | Path | None = None,
 ) -> tuple[str, list[SourceCitation], int]:
     """Validate input, retrieve matching chunks, and build the final prompt."""
     cleaned_question = (question or "").strip()
@@ -109,12 +161,13 @@ def _prepare_rag_call(
 
     history = chat_history or []
 
-    if not vector_store_exists():
+    store_dir = vectorstore_dir if vectorstore_dir is not None else get_settings().vectorstore_dir
+    if not vector_store_exists(store_dir):
         raise FileNotFoundError(
-            "No knowledge base found. Build the index first...."
+            "No knowledge base found. Upload documents and build the index first."
         )
 
-    vectorstore = load_vector_store()
+    vectorstore = load_vector_store(store_dir)
 
     try:
         retrieved_docs = retrieve_documents(vectorstore, cleaned_question, k=k)
@@ -135,11 +188,81 @@ def _prepare_rag_call(
     return final_prompt, extract_sources(retrieved_docs), len(retrieved_docs)
 
 
+def _prepare_general_call(
+    question: str,
+    chat_history: list[dict] | None = None,
+    k: int | None = None,
+) -> tuple[str, list[SourceCitation], int]:
+    """Validate input and build a general conversational prompt without retrieval."""
+    cleaned_question = (question or "").strip()
+    if not cleaned_question:
+        raise ValueError("Please enter a question.")
+
+    history_text = format_chat_history(chat_history or [])
+    prompt = load_general_prompt()
+    final_prompt = prompt.format(
+        chat_history=history_text,
+        question=cleaned_question,
+    )
+    return final_prompt, [], 0
+
+
+_BUILTIN_ROUTE_HANDLERS = {
+    "general_query": _prepare_general_call,
+    "rag_query": _prepare_rag_call,
+}
+
+
+def register_default_route_handlers() -> None:
+    """Bind built-in prepare handlers to any unbound default routes."""
+    for route_name, handler in _BUILTIN_ROUTE_HANDLERS.items():
+        route_cfg = get_route(route_name)
+        if route_cfg is not None and route_cfg.prepare_fn is None:
+            bind_route_handler(route_name, handler)
+
+
+register_default_route_handlers()
+
+
+def _prepare_query_call(
+    question: str,
+    chat_history: list[dict] | None = None,
+    k: int | None = None,
+    route_override: str | None = None,
+    vectorstore_dir: str | Path | None = None,
+) -> tuple[str, list[SourceCitation], int, str]:
+    """Route the query and prepare the prompt/context for the chosen route."""
+    register_default_route_handlers()
+    decision = classify_route(
+        question,
+        chat_history=chat_history,
+        route_override=route_override,
+    )
+    route_cfg = get_route(decision.route)
+    if route_cfg is None or route_cfg.prepare_fn is None:
+        raise RuntimeError(f"Route '{decision.route}' has no handler configured.")
+
+    handler_kwargs: dict[str, Any] = {
+        "chat_history": chat_history,
+        "k": k,
+    }
+    params = inspect.signature(route_cfg.prepare_fn).parameters
+    if "vectorstore_dir" in params:
+        handler_kwargs["vectorstore_dir"] = vectorstore_dir
+
+    final_prompt, sources, num_chunks = route_cfg.prepare_fn(
+        question,
+        **handler_kwargs,
+    )
+    return final_prompt, sources, num_chunks, decision.route
+
+
 def _reduce_stream_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Combine streamed events into a single summary output for LangSmith."""
     tokens: list[str] = []
     sources: list[SourceCitation] = []
     num_chunks = 0
+    route: str | None = None
     error: str | None = None
 
     for event in events:
@@ -147,8 +270,11 @@ def _reduce_stream_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         if kind == "sources":
             sources = event.get("sources", [])
             num_chunks = event.get("num_chunks", 0)
+            route = event.get("route") or route
         elif kind == "token":
             tokens.append(event.get("content", ""))
+        elif kind == "done":
+            route = event.get("route") or route
         elif kind == "error":
             error = event.get("detail")
 
@@ -156,6 +282,7 @@ def _reduce_stream_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         "answer": "".join(tokens).strip(),
         "sources": sources,
         "num_chunks": num_chunks,
+        "route": route,
     }
     if error:
         result["error"] = error
@@ -167,9 +294,15 @@ def ask_question(
     question: str,
     chat_history: list[dict] | None = None,
     k: int | None = None,
+    route: str | None = None,
+    vectorstore_dir: str | Path | None = None,
 ) -> RAGResponse:
-    final_prompt, sources, num_chunks = _prepare_rag_call(
-        question, chat_history=chat_history, k=k
+    final_prompt, sources, num_chunks, selected_route = _prepare_query_call(
+        question,
+        chat_history=chat_history,
+        k=k,
+        route_override=route,
+        vectorstore_dir=vectorstore_dir,
     )
     llm = get_llm()
 
@@ -191,6 +324,7 @@ def ask_question(
         answer=cleaned_answer,
         sources=sources,
         num_chunks=num_chunks,
+        route=selected_route,
     )
 
 
@@ -203,17 +337,28 @@ def ask_question_stream(
     question: str,
     chat_history: list[dict] | None = None,
     k: int | None = None,
+    route: str | None = None,
+    vectorstore_dir: str | Path | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stream RAG answer tokens after validating input and retrieving sources.
+    """Stream answer tokens after routing, validating input, and preparing context.
 
     Yields event dicts with `type` in {"sources", "token", "done", "error"}.
     Validation and retrieval errors raise before the first yield so HTTP handlers
     can return proper 4xx/5xx status codes prior to opening the SSE stream.
     """
-    final_prompt, sources, num_chunks = _prepare_rag_call(
-        question, chat_history=chat_history, k=k
+    final_prompt, sources, num_chunks, selected_route = _prepare_query_call(
+        question,
+        chat_history=chat_history,
+        k=k,
+        route_override=route,
+        vectorstore_dir=vectorstore_dir,
     )
-    yield {"type": "sources", "sources": sources, "num_chunks": num_chunks}
+    yield {
+        "type": "sources",
+        "sources": sources,
+        "num_chunks": num_chunks,
+        "route": selected_route,
+    }
 
     llm = get_llm()
     full_parts: list[str] = []
@@ -236,7 +381,12 @@ def ask_question_stream(
         }
         return
 
-    yield {"type": "done", "answer": cleaned_answer, "num_chunks": num_chunks}
+    yield {
+        "type": "done",
+        "answer": cleaned_answer,
+        "num_chunks": num_chunks,
+        "route": selected_route,
+    }
 
 
 @traceable(
@@ -247,14 +397,28 @@ def ask_question_stream(
 def build_index(
     rebuild: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    documents_dir: str | Path | None = None,
+    vectorstore_dir: str | Path | None = None,
 ) -> dict:
-    if vector_store_exists() and not rebuild:
+    settings = get_settings()
+    docs_dir = documents_dir if documents_dir is not None else settings.documents_dir
+    store_dir = vectorstore_dir if vectorstore_dir is not None else settings.vectorstore_dir
+
+    if vector_store_exists(store_dir) and not rebuild:
         return {"status": "skipped", "num_files": None, "num_chunks": None}
 
     if rebuild:
-        _, num_files, num_chunks = rebuild_vector_store(on_progress=on_progress)
+        _, num_files, num_chunks = rebuild_vector_store(
+            documents_dir=docs_dir,
+            persist_directory=store_dir,
+            on_progress=on_progress,
+        )
     else:
-        _, num_files, num_chunks = create_vector_store(on_progress=on_progress)
+        _, num_files, num_chunks = create_vector_store(
+            documents_directory=docs_dir,
+            persists_directory=store_dir,
+            on_progress=on_progress,
+        )
 
     return {"status": "built", "num_files": num_files, "num_chunks": num_chunks}
 

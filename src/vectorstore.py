@@ -53,13 +53,13 @@ def create_vector_store(
     # 4) Persist the index so we can reload it later without rebuilding.
     if on_progress:
         on_progress("Saving vector store...")
-    persist_path=Path(persists_directory)
-    persist_path.mkdir(parents=True,exist_ok=True)
-    vector_store.save_local(str(persist_path),index_name=INDEX_NAME)
+    persist_path = Path(persists_directory)
+    persist_path.mkdir(parents=True, exist_ok=True)
+    vector_store.save_local(str(persist_path), index_name=INDEX_NAME)
 
-    invalidate_vector_store_cache()
+    invalidate_vector_store_cache(persist_path)
 
-    return vector_store,num_files,len(chunks)
+    return vector_store, num_files, len(chunks)
 
 _store_cache: dict[str, FAISS] = {}
 _store_lock = threading.Lock()
@@ -69,10 +69,13 @@ def _cache_key(persist_directory: str | Path) -> str:
     return str(Path(persist_directory).resolve())
 
 
-def invalidate_vector_store_cache() -> None:
-    """Drop the in-memory index so the next load reads it from disk."""
+def invalidate_vector_store_cache(persist_directory: str | Path | None = None) -> None:
+    """Drop one (or all) in-memory indexes so the next load reads from disk."""
     with _store_lock:
-        _store_cache.clear()
+        if persist_directory is None:
+            _store_cache.clear()
+        else:
+            _store_cache.pop(_cache_key(persist_directory), None)
 
 def load_vector_store(persist_directory: str | Path = DEFAULT_VECTORSTORE_DIR) -> FAISS:
     key = _cache_key(persist_directory)
@@ -115,7 +118,7 @@ def rebuild_vector_store(
 
 
 def clear_vector_store(persist_directory: str | Path = DEFAULT_VECTORSTORE_DIR) -> None:
-    invalidate_vector_store_cache()
+    invalidate_vector_store_cache(persist_directory)
     folder = Path(persist_directory)
     if folder.exists():
         shutil.rmtree(folder)
